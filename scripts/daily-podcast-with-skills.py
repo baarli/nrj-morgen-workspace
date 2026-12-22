@@ -16,10 +16,13 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from podcast_media import episode_key, job_lock, review_videos, write_json
+from podcast_signal import ClipError
+
 # Legg til skills_lib i path
 sys.path.insert(0, '/root/.openclaw')
 
-from skills_lib import PodcastClipper, PerfectClipFinder, AudioProducer, EmailSender
+from skills_lib import PodcastClipper, EmailSender
 
 
 # Konfigurasjon
@@ -49,10 +52,7 @@ def load_processed():
 
 
 def save_processed(processed):
-    """Lagre liste over prosesserte episoder"""
-    CACHE_FILE.parent.mkdir(exist_ok=True)
-    with open(CACHE_FILE, 'w') as f:
-        json.dump(processed, f, indent=2)
+    write_json(CACHE_FILE, processed)
 
 
 def process_podcast(podcast_key: str, processed: dict, use_perfect_clip: bool = True):
@@ -83,8 +83,9 @@ def process_podcast(podcast_key: str, processed: dict, use_perfect_clip: bool = 
     
     # Sjekk om denne episoden er prosessert
     import re
-    episode_id = re.sub(r'[^\w]', '_', episode_title[:30])
-    if episode_id in processed.get(podcast_key, []):
+    legacy_id = re.sub(r'[^\w]', '_', episode_title[:30])
+    episode_id = episode_key(episode)
+    if set(processed.get(podcast_key, ())).intersection((episode_id, legacy_id)):
         print(f"   ⚠️  Episode allerede prosessert")
         return None
     
@@ -96,66 +97,19 @@ def process_podcast(podcast_key: str, processed: dict, use_perfect_clip: bool = 
     
     print(f"   ✅ Nedlastet")
     
-    # SKILL: PerfectClipFinder - Finn beste klipp
-    clips = []
-    
-    if use_perfect_clip:
-        print(f"   🔍 Finner PERFECT klipp...")
-        finder = PerfectClipFinder(audio_path)
-        perfect_clips = finder.find_perfect_clips(num_clips=3)
-        
-        for i, clip_info in enumerate(perfect_clips):
-            start = clip_info['start']
-            end = clip_info['end']
-            duration = clip_info['duration']
-            
-            # SKILL: PodcastClipper - Lag klipp
-            clip_audio = str(WORK_DIR / today / podcast_key / f"clip_{i}_perfect.mp3")
-            clip_video = str(WORK_DIR / today / podcast_key / f"clip_{i}_perfect.mp4")
-            
-            if clipper.create_clip(audio_path, start, end, clip_audio):
-                # SKILL: AudioProducer - Lag video
-                producer = AudioProducer()
-                if producer.create_social_media_video(clip_audio, clip_video):
-                    clips.append({
-                        'type': 'perfect',
-                        'start': start,
-                        'end': end,
-                        'duration': duration,
-                        'score': round(clip_info['total_score'], 1),
-                        'audio_energy': round(clip_info['audio_energy'], 1),
-                        'laughter_detection': round(clip_info['laughter_detection'], 1),
-                        'conversation_pace': round(clip_info['conversation_pace'], 1),
-                        'emotional_intensity': round(clip_info['emotional_intensity'], 1),
-                        'viral_potential': round(clip_info['viral_potential'], 1),
-                        'audio_path': clip_audio,
-                        'video_path': clip_video
-                    })
-                    print(f"   ✅ Perfect Clip {i+1}: {start}s (Score: {clip_info['total_score']:.1f})")
-    else:
-        # Fallback: faste tidssegmenter
-        clip_configs = [
-            {"start": 120, "duration": 30, "type": "laughter"},
-            {"start": 450, "duration": 30, "type": "conversation"},
-            {"start": 890, "duration": 30, "type": "reaction"}
-        ]
-        
-        for i, cfg in enumerate(clip_configs):
-            clip_audio = str(WORK_DIR / today / podcast_key / f"clip_{i}_{cfg['type']}.mp3")
-            clip_video = str(WORK_DIR / today / podcast_key / f"clip_{i}_{cfg['type']}.mp4")
-            
-            if clipper.create_clip(audio_path, cfg['start'], cfg['start'] + cfg['duration'], clip_audio):
-                producer = AudioProducer()
-                if producer.create_social_media_video(clip_audio, clip_video):
-                    clips.append({
-                        'type': cfg['type'],
-                        'start': cfg['start'],
-                        'end': cfg['start'] + cfg['duration'],
-                        'duration': cfg['duration'],
-                        'score': 70,
-                        'video_path': clip_video
-                    })
-    
+    try:
+        today_dir = WORK_DIR / today / podcast_key
+        clips = review_videos(audio_path, today_dir, podcast_key, ranked=use_perfect_clip, title=episode_title)
+    except ClipError as exc:
+        print(f"   Klippingen ble stoppet. {exc}")
+        return None
+    except (OSError, ValueError):
+        print("   Kontroller lydfilen og skrivetilgangen")
+        return None
+    if not clips:
+        print("   Ingen tydelige lydpartier. Episoden kan prøves igjen")
+        return None
+
     # Marker som prosessert
     if podcast_key not in processed:
         processed[podcast_key] = []
@@ -179,7 +133,7 @@ def main():
     parser.add_argument('--send-email', action='store_true',
                         help='Send e-post med klipp')
     parser.add_argument('--no-perfect-clip', action='store_true',
-                        help='Bruk faste tidssegmenter (ikke perfect clip)')
+                        help='Vis tydelige lydpartier i tidsrekkefølge')
     
     args = parser.parse_args()
     
@@ -193,8 +147,8 @@ def main():
     print("")
     print("Skills brukt:")
     print("  📦 podcast_clipper - Hente episoder")
-    print("  🎯 perfect_clip_finder - Finne beste klipp")
-    print("  🎵 audio_producer - Lage video")
+    print("  🎯 Lokal lydanalyse og pauser")
+    print("  🎵 Lokal prøvevideo med lydbølge")
     print("  📧 email_sender - Sende e-post")
     
     # Last processed cache
@@ -230,4 +184,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        with job_lock(WORK_DIR):
+            main()
+    except ClipError as exc:
+        sys.exit(str(exc))

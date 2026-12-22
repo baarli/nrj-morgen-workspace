@@ -11,13 +11,17 @@ import re
 import smtplib
 import sys
 from datetime import datetime
-from email.mime.audio import MIMEAudio
 from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
 import urllib.request
 import xml.etree.ElementTree as ET
+
+from podcast_media import episode_key, job_lock, review_videos, write_json
+from podcast_signal import ClipError
+
+from podcast_media import download
 
 # Konfigurasjon
 PODCASTS = {
@@ -44,10 +48,8 @@ def load_processed():
     return {}
 
 def save_processed(processed):
-    """Lagre liste over prosesserte episoder"""
-    CACHE_FILE.parent.mkdir(exist_ok=True)
-    with open(CACHE_FILE, 'w') as f:
-        json.dump(processed, f, indent=2)
+    write_json(CACHE_FILE, processed)
+
 
 def fetch_rss(rss_url):
     """Hent og parse RSS-feed"""
@@ -74,27 +76,6 @@ def fetch_rss(rss_url):
     except Exception as e:
         print(f"❌ Feil ved henting av RSS: {e}")
         return []
-
-def download_episode(audio_url, output_path):
-    """Last ned episode"""
-    try:
-        urllib.request.urlretrieve(audio_url, output_path)
-        return True
-    except Exception as e:
-        print(f"❌ Feil ved nedlasting: {e}")
-        return False
-
-def create_clip(input_path, output_path, start, duration):
-    """Lag klipp med ffmpeg"""
-    cmd = f'ffmpeg -y -i "{input_path}" -ss {start} -t {duration} -c copy "{output_path}"'
-    result = os.system(cmd)
-    return result == 0
-
-def create_video(input_path, output_path):
-    """Konverter til videoformat (1080x1920)"""
-    cmd = f'ffmpeg -y -i "{input_path}" -f lavfi -i "color=c=#1a1a2e:s=1080x1920:d=30" -shortest -c:v libx264 -c:a aac -b:a 128k -pix_fmt yuv420p "{output_path}"'
-    result = os.system(cmd)
-    return result == 0
 
 def send_email_with_clips(recipient, clips_info, smtp_host="smtp.gmail.com", smtp_port=587, username=None, password=None):
     """Send e-post med klipp vedlegg"""
@@ -196,8 +177,9 @@ def process_podcast(podcast_key, processed):
     episode_title = latest['title']
     
     # Sjekk om denne episoden er prosessert
-    episode_id = re.sub(r'[^\w]', '_', episode_title[:30])
-    if episode_id in processed.get(podcast_key, []):
+    legacy_id = re.sub(r'[^\w]', '_', episode_title[:30])
+    episode_id = episode_key(latest)
+    if set(processed.get(podcast_key, ())).intersection((episode_id, legacy_id)):
         print(f"   ⚠️  Episode allerede prosessert: {episode_title[:50]}...")
         return None
     
@@ -207,38 +189,20 @@ def process_podcast(podcast_key, processed):
     today_dir = WORK_DIR / today / podcast_key
     today_dir.mkdir(parents=True, exist_ok=True)
     
-    # Last ned episode
-    safe_title = re.sub(r'[^\w\s-]', '', episode_title).strip().replace(' ', '_')[:30]
-    audio_path = today_dir / f"{safe_title}.mp3"
-    
-    if not download_episode(latest['audio_url'], audio_path):
+    try:
+        audio_path = today_dir / f"episode_{episode_id[:16]}.mp3"
+        download(latest["audio_url"], audio_path)
+        clips = review_videos(audio_path, today_dir, podcast_key, ranked=True, title=episode_title)
+    except ClipError as exc:
+        print(f"   Klippingen ble stoppet. {exc}")
         return None
-    
-    print(f"   ✅ Nedlastet: {audio_path.name}")
-    
-    # Lag 3 klipp
-    clips = []
-    clip_configs = [
-        {"start": 120, "duration": 30, "type": "laughter"},
-        {"start": 450, "duration": 30, "type": "conversation"},
-        {"start": 890, "duration": 30, "type": "reaction"}
-    ]
-    
-    for i, cfg in enumerate(clip_configs):
-        clip_audio = today_dir / f"clip_{i}_{cfg['type']}.mp3"
-        clip_video = today_dir / f"clip_{i}_{cfg['type']}.mp4"
-        
-        if create_clip(audio_path, clip_audio, cfg['start'], cfg['duration']):
-            if create_video(clip_audio, clip_video):
-                clips.append({
-                    "type": cfg['type'],
-                    "start": cfg['start'],
-                    "end": cfg['start'] + cfg['duration'],
-                    "audio_path": str(clip_audio),
-                    "video_path": str(clip_video)
-                })
-                print(f"   ✅ Klipp {i+1}: {cfg['type']} ({cfg['start']}s - {cfg['start']+cfg['duration']}s)")
-    
+    except (OSError, ValueError):
+        print("   Kontroller lydfilen og skrivetilgangen")
+        return None
+    if not clips:
+        print("   Ingen tydelige lydpartier. Episoden kan prøves igjen")
+        return None
+
     # Marker som prosessert
     if podcast_key not in processed:
         processed[podcast_key] = []
@@ -294,4 +258,8 @@ def main():
     print("=" * 60)
 
 if __name__ == '__main__':
-    main()
+    try:
+        with job_lock(WORK_DIR):
+            main()
+    except ClipError as exc:
+        sys.exit(str(exc))

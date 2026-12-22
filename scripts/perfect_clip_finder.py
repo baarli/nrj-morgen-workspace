@@ -1,1 +1,1 @@
-/root/.openclaw/workspace/scripts/perfect-clip-finder.py
+perfect-clip-finder.py
