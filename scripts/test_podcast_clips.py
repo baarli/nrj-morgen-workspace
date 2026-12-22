@@ -136,6 +136,17 @@ class TestPodcasts(unittest.TestCase):
         self.assertEqual(media.digest(dest), previous)
         self.assertEqual(media.digest(self.source), original)
 
+    def test_low_rate_frames_keep_duration(self):
+        # The source is 8 kHz. Some FFmpeg releases include the full MP3
+        # padding in the probed duration even after a successful encode.
+        for extension in ("mp3", "m4a", "wav"):
+            target = self.root / ("voice." + extension)
+            media.cut(self.source, .45, 3.35, target)
+            rate = command(["ffprobe", "-v", "error", "-select_streams", "a:0",
+                            "-show_entries", "stream=sample_rate", "-of", "csv=p=0", target])
+            self.assertEqual(int(rate), 8000 if extension == "wav" else 48000)
+            self.assertAlmostEqual(probe(target), 2.9, delta=.08)
+
     def test_missing_decoder_or_invalid_source(self):
         with patch.dict(os.environ, PATH=""):
             with self.assertRaises(ClipError):

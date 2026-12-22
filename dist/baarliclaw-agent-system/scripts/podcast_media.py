@@ -109,8 +109,10 @@ def cut(source, start, end, target):
     length = probe(source)
     if not 0 <= start < end <= length + .001 or not math.isfinite(end):
         raise ClipError("Intervallet er utenfor lydfilen")
-    codecs = {".mp3": ["libmp3lame", "-b:a", "192k"],
-              ".m4a": ["aac", "-b:a", "192k"], ".wav": ["pcm_s16le"],
+    # At 8 kHz, MP3 priming and frame padding can add nearly 200 ms to a
+    # short excerpt. Use a common output clock without relaxing the duration check.
+    codecs = {".mp3": ["libmp3lame", "-ar", "48000", "-b:a", "192k"],
+              ".m4a": ["aac", "-ar", "48000", "-b:a", "192k"], ".wav": ["pcm_s16le"],
               ".flac": ["flac"]}
     codec = codecs.get(Path(target).suffix.lower())
     if not codec:
@@ -163,7 +165,7 @@ def video(source, target, text="", nrj=False):
         command(FFMPEG + inputs + ["-filter_complex", filters, "-map", "[out]",
                                    "-map", "0:a:0", "-map_metadata", "-1",
                                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
-                                   "-threads", "2", "-c:a", "aac", "-b:a", "192k",
+                                   "-threads", "2", "-c:a", "aac", "-ar", "48000", "-b:a", "192k",
                                    "-t", f"{length:.6f}", "-movflags", "+faststart",
                                    str(tmp)], timeout=900, cwd=tmp.parent)
         if abs(probe(tmp, video=True) - length) > .15:
