@@ -164,6 +164,35 @@ def daily(local=None, directory=None, count=3, minimum=MIN_SECONDS, maximum=MAX_
         return len(output)
 
 
+def review_status(directory=None):
+    folder = Path(directory or CACHE_DIR) / datetime.now().strftime("%Y%m%d")
+    proposals = folder / "moments.json"
+    if not folder.exists():
+        return "Ingen registrert produksjon i dag"
+    with job_lock(folder):
+        if proposals.is_symlink():
+            raise ClipError("Ugyldig kontrollfil")
+        if not proposals.is_file():
+            return "Ingen fullført analyse i dag"
+        rows = json.loads(proposals.read_text(encoding="utf-8"))
+        if rows == []:
+            return "0 tydelige lydpartier. Lytt manuelt"
+        marker = folder / "episode.json"
+        if not marker.is_file() or marker.is_symlink():
+            raise ClipError("Klippene mangler ferdigkontroll")
+        job = json.loads(marker.read_text(encoding="utf-8"))
+        if not isinstance(job, dict) or not isinstance(rows, list) or not job.get("source"):
+            raise ClipError("Ugyldig kontrollfil")
+        if not completed(folder, job["source"]):
+            raise ClipError("Dagens filer er endret eller ufullstendige")
+        for row in rows:
+            if abs(probe(folder / row["file"]) - row["duration"]) > .15:
+                raise ClipError("Feil lydlengde i dagens klipp")
+        if len(rows) == 1:
+            return "1 kontrollert klipp til gjennomlytting"
+        return f"{len(rows)} kontrollerte klipp til gjennomlytting"
+
+
 def selection_args(parser):
     parser.add_argument("--clips", type=int, default=3)
     parser.add_argument("--min-duration", type=float, default=MIN_SECONDS)
@@ -174,6 +203,7 @@ def main():
     parser = argparse.ArgumentParser(description="Finn og klipp lokale podkastutkast")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("fetch-latest")
+    commands.add_parser("status").add_argument("--output-dir")
     listing = commands.add_parser("list")
     listing.add_argument("--limit", type=int, default=10)
     fetch = commands.add_parser("download")
@@ -203,6 +233,8 @@ def main():
     try:
         if args.command == "fetch-latest":
             print(f"Hentet {len(fetch_rss(allow_cache=False))} episoder")
+        elif args.command == "status":
+            print(review_status(args.output_dir))
         elif args.command == "list":
             list_episodes(args.limit)
         elif args.command == "download":

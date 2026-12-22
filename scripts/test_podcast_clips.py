@@ -179,7 +179,11 @@ class TestPodcasts(unittest.TestCase):
             self.assertEqual(self.clipper.daily(self.source, self.root), 3)
             self.assertEqual(self.clipper.daily(self.source, self.root), 0)
             rows = json.loads((folder / "moments.json").read_text())
+            (folder / "clip_old.mp3").write_bytes(b"unrelated")
+            self.assertTrue(self.clipper.review_status(self.root).startswith("3 "))
             (folder / rows[0]["file"]).write_bytes(b"broken")
+            with self.assertRaises(ClipError):
+                self.clipper.review_status(self.root)
             self.assertEqual(self.clipper.daily(self.source, self.root), 3)
         for row in json.loads((folder / "moments.json").read_text()):
             self.assertEqual(media.digest(folder / row["file"]), row["sha256"])
@@ -191,6 +195,11 @@ class TestPodcasts(unittest.TestCase):
                                  capture_output=True, timeout=90)
         self.assertEqual(outcome.returncode, 0, outcome.stderr)
         self.assertEqual(len(list(target.rglob("clip_*.mp3"))), 1)
+        check = subprocess.run(["bash", HERE / "verify-podcast-system.sh", "--local"],
+                               env=dict(os.environ, PODCAST_CLIP_DIR=str(target)),
+                               capture_output=True, timeout=45)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertIn(b"1 kontrollert klipp", check.stdout)
         stdout = command([sys.executable, "-B", HERE / "podcast-clipper.py", "analyze",
                           "--file", self.source, "--clips", "2"])
         self.assertEqual(len(json.loads(stdout)), 2)
@@ -201,6 +210,7 @@ class TestPodcasts(unittest.TestCase):
             self.assertEqual(self.clipper.daily(silent, self.root), 0)
         self.assertFalse(list(self.root.rglob("episode.json")))
         self.assertFalse(list(self.root.rglob("clip*")))
+        self.assertTrue(self.clipper.review_status(self.root).startswith("0 "))
         self.assertEqual(media.review_videos(silent, self.root, "nrj"), [])
 
     def test_missing_rayo(self):

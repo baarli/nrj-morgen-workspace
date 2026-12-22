@@ -10,6 +10,7 @@ Use the existing Python 3 installation and FFmpeg and FFprobe on PATH. FFmpeg ne
 python3 scripts/podcast-clipper.py analyze --file input.wav --output moments.json
 python3 scripts/perfect-clip-finder.py input.wav --clips 5 --min-duration 2 --max-duration 90
 bash scripts/daily-podcast-clips.sh --file input.wav --output-dir review
+PODCAST_CLIP_DIR=review bash scripts/verify-podcast-system.sh --local
 python3 scripts/podcast-clipper.py create-clip --file input.wav --start 0.5 --end 3.25 --output cut.mp3
 python3 scripts/podcast-clipper.py to-video --audio cut.mp3 --text "Preview" --output draft.mp4
 ```
