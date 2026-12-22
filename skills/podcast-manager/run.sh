@@ -126,15 +126,8 @@ cmd_status() {
     # Check today's production
     echo ""
     echo -e "${BLUE}📁 Today's Production${NC}"
-    TODAY_DIR="/tmp/podcast-clips/$(date +%Y%m%d)"
-    if [ -d "$TODAY_DIR" ]; then
-        CLIP_COUNT=$(ls -1 "$TODAY_DIR"/*.mp3 2>/dev/null | wc -l)
-        echo "  Clips: $CLIP_COUNT"
-        echo "  Location: $TODAY_DIR"
-    else
-        echo "  No production today"
-    fi
-    
+    python3 -B "$SCRIPT_DIR/scripts/podcast-clipper.py" status
+
     # Check cron
     echo ""
     echo -n "Cron job: "

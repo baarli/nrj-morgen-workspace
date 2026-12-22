@@ -7,16 +7,17 @@ Video-redigering og -behandling med ffmpeg
 import os
 import sys
 import subprocess
+import logging
+import math
+import shutil
+import tempfile
 import json
 import re
 from typing import Optional, List, Tuple, Dict
 from dataclasses import dataclass
 from pathlib import Path
 
-sys.path.insert(0, '/root/.openclaw/workspace/scripts')
-from baarliclaw_toolkit import setup_logging
-
-logger = setup_logging("VideoToolkit")
+logger = logging.getLogger("VideoToolkit")
 
 @dataclass
 class VideoInfo:
@@ -41,45 +42,42 @@ class VideoProcessor:
     
     def _find_ffmpeg(self) -> Optional[str]:
         """Find ffmpeg binary"""
-        try:
-            result = subprocess.run(['which', 'ffmpeg'], 
-                                  capture_output=True, text=True)
-            if result.returncode == 0:
-                return result.stdout.strip()
-        except:
-            pass
-        
-        # Common paths
-        for path in ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/opt/ffmpeg/bin/ffmpeg']:
-            if os.path.exists(path):
-                return path
-        return None
-    
-    def _run_ffmpeg(self, args: List[str], timeout: int = 300) -> Tuple[bool, str]:
+        return shutil.which("ffmpeg")
+
+    def _run_ffmpeg(self, args: List[str], timeout: int = 300, cwd=None) -> Tuple[bool, str]:
         """Run ffmpeg command"""
         if not self.ffmpeg_path:
             return False, "ffmpeg not found"
         
-        cmd = [self.ffmpeg_path] + args
+        target = Path(args[-1]).absolute()
+        if not target.suffix or target.is_symlink():
+            return False, "Invalid destination"
+        inputs = [Path(args[i + 1]).resolve() for i, option in enumerate(args) if option == "-i"]
+        if target.resolve() in inputs or not all(path.is_file() for path in inputs):
+            return False, "Choose local files and a separate output path"
         try:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout
-            )
-            if result.returncode == 0:
+            with tempfile.TemporaryDirectory(prefix=".video-", dir=target.parent) as directory:
+                temp = Path(directory) / ("video" + target.suffix)
+                cmd = [self.ffmpeg_path, "-v", "error", "-xerror", "-nostdin",
+                       "-threads", "1", "-filter_threads", "1",
+                       "-protocol_whitelist", "file,pipe", *args[:-1],
+                       "-threads", "2", str(temp)]
+                result = subprocess.run(cmd, capture_output=True, text=True,
+                                        timeout=timeout, cwd=cwd)
+                if result.returncode or not temp.is_file() or not temp.stat().st_size:
+                    return False, "FFmpeg did not produce a valid file"
+                os.replace(temp, target)
                 return True, result.stdout
-            else:
-                return False, result.stderr
         except subprocess.TimeoutExpired:
             return False, "Timeout"
-        except Exception as e:
-            return False, str(e)
-    
+        except OSError:
+            return False, "Unable to process the requested files"
+
     def get_info(self, video_path: str) -> Optional[VideoInfo]:
         """Get video metadata using ffprobe"""
-        ffprobe = self.ffmpeg_path.replace('ffmpeg', 'ffprobe') if self.ffmpeg_path else 'ffprobe'
+        ffprobe = shutil.which("ffprobe")
+        if not ffprobe or not Path(video_path).is_file():
+            return None
         
         cmd = [
             ffprobe,
@@ -87,7 +85,8 @@ class VideoProcessor:
             '-print_format', 'json',
             '-show_format',
             '-show_streams',
-            video_path
+            '-protocol_whitelist', 'file,pipe',
+            str(Path(video_path).resolve())
         ]
         
         try:
@@ -101,7 +100,8 @@ class VideoProcessor:
             video_stream = None
             audio_stream = None
             for stream in data.get('streams', []):
-                if stream['codec_type'] == 'video' and not video_stream:
+                if (stream['codec_type'] == 'video' and not video_stream and
+                        not stream.get('disposition', {}).get('attached_pic')):
                     video_stream = stream
                 elif stream['codec_type'] == 'audio' and not audio_stream:
                     audio_stream = stream
@@ -110,7 +110,9 @@ class VideoProcessor:
                 return None
             
             # Parse fps
-            fps_str = video_stream.get('r_frame_rate', '0/1')
+            fps_str = video_stream.get('avg_frame_rate')
+            if not fps_str or fps_str == '0/0':
+                fps_str = video_stream.get('r_frame_rate', '0/1')
             if '/' in fps_str:
                 num, den = fps_str.split('/')
                 fps = float(num) / float(den) if float(den) != 0 else 0
@@ -119,18 +121,18 @@ class VideoProcessor:
             
             return VideoInfo(
                 path=video_path,
-                duration=float(data.get('format', {}).get('duration', 0)),
+                duration=float(video_stream.get('duration') or data['format'].get('duration') or 0),
                 width=video_stream.get('width', 0),
                 height=video_stream.get('height', 0),
                 fps=fps,
                 codec=video_stream.get('codec_name', 'unknown'),
-                bitrate=int(video_stream.get('bit_rate', 0)),
+                bitrate=int(video_stream.get('bit_rate') or 0),
                 audio_codec=audio_stream.get('codec_name') if audio_stream else None,
-                audio_bitrate=int(audio_stream.get('bit_rate', 0)) if audio_stream else None
+                audio_bitrate=int(audio_stream.get('bit_rate') or 0) if audio_stream else None
             )
             
-        except Exception as e:
-            logger.error(f"Failed to get video info: {e}")
+        except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+            logger.error('Failed to get video info')
             return None
     
     def trim(self, input_path: str, output_path: str, 
@@ -144,15 +146,17 @@ class VideoProcessor:
             start: Start time in seconds
             duration: Duration in seconds
         """
+        info = self.get_info(input_path)
+        if (not info or not math.isfinite(start + duration) or start < 0 or duration <= 0
+                or start + duration > info.duration + .001):
+            return False
+        # Decode at the requested timestamp, including between keyframes.
         args = [
-            '-i', input_path,
-            '-ss', str(start),
-            '-t', str(duration),
-            '-c', 'copy',  # Copy without re-encoding (fast)
-            '-y',  # Overwrite output
-            output_path
+            '-ss', str(start), '-i', str(Path(input_path).resolve()),
+            '-t', str(duration), '-map', '0:v:0', '-map', '0:a:0?',
+            '-map_metadata', '-1', output_path
         ]
-        
+
         success, error = self._run_ffmpeg(args)
         if success:
             logger.info(f"Trimmed: {output_path}")
@@ -174,16 +178,17 @@ class VideoProcessor:
             height: New height (optional)
             maintain_aspect: Keep aspect ratio
         """
-        if maintain_aspect and (width or height):
-            if width and height:
-                scale = f"{width}:{height}"
-            elif width:
-                scale = f"{width}:-2"  # -2 ensures even number
-            else:
-                scale = f"-2:{height}"
+        if (not width and not height) or any(v is not None and (type(v) is not int or v <= 0)
+                                            for v in (width, height)):
+            return False
+        if maintain_aspect and width and height:
+            scale = (f"{width}:{height}:force_original_aspect_ratio=decrease:"
+                     "force_divisible_by=2,setsar=1")
+        elif maintain_aspect:
+            scale = f"{width or -2}:{height or -2}"
         else:
-            scale = f"{width or -1}:{height or -1}"
-        
+            scale = f"{width or 'iw'}:{height or 'ih'},setsar=1"
+
         args = [
             '-i', input_path,
             '-vf', f'scale={scale}',
@@ -242,29 +247,42 @@ class VideoProcessor:
     
     def concatenate(self, input_paths: List[str], output_path: str) -> bool:
         """Concatenate multiple videos"""
-        # Create concat file
-        concat_file = '/tmp/concat_list.txt'
-        with open(concat_file, 'w') as f:
-            for path in input_paths:
-                f.write(f"file '{path}'\n")
-        
-        args = [
-            '-f', 'concat',
-            '-safe', '0',
-            '-i', concat_file,
-            '-c', 'copy',
-            '-y',
-            output_path
-        ]
-        
-        success, error = self._run_ffmpeg(args)
-        
-        # Cleanup
-        try:
-            os.remove(concat_file)
-        except:
-            pass
-        
+        paths = [Path(path).resolve() for path in input_paths]
+        if (not paths or Path(output_path).resolve() in paths or
+                any(not p.is_file() or any(c in str(p) for c in "\r\n") for p in paths)):
+            return False
+        streams = [self.get_info(str(path)) for path in paths]
+        if any(not stream for stream in streams):
+            return False
+        formats = {(i.width, i.height, i.codec, i.audio_codec, round(i.fps, 3)) for i in streams}
+        if len(formats) != 1:
+            logger.error("Normalize source formats before concatenation")
+            return False
+        # Split decoder contexts so priming samples in the next AAC file cannot
+        # move timestamps backwards at the join. No shared concat file is needed.
+        args, chain, pads = [], [], []
+        audio = bool(streams[0].audio_codec)
+        for index, (path, stream) in enumerate(zip(paths, streams)):
+            if not math.isfinite(stream.duration) or stream.duration <= 0:
+                return False
+            if index:
+                args += ["-threads", "1", "-protocol_whitelist", "file,pipe"]
+            args += ["-i", str(path)]
+            chain.append(f"[{index}:v:0]setpts=PTS-STARTPTS[v{index}]")
+            pads.append(f"[v{index}]")
+            if audio:
+                chain.append(f"[{index}:a:0]aresample=48000,apad,atrim=duration={stream.duration},"
+                             f"asetpts=N/SR/TB[a{index}]")
+                pads.append(f"[a{index}]")
+        output = "[video][sound]" if audio else "[video]"
+        chain.append("".join(pads) + f"concat=n={len(paths)}:v=1:a={int(audio)}" + output)
+        args += ["-filter_complex_threads", "1", "-filter_complex", ";".join(chain),
+                 "-map", "[video]"]
+        if audio:
+            args += ["-map", "[sound]", "-b:a", "192k"]
+        if Path(output_path).suffix.lower() in {".mp4", ".mov", ".m4v"}:
+            args += ["-c:v", "libx264", "-crf", "17"]
+        success, error = self._run_ffmpeg([*args, output_path])
         if success:
             logger.info(f"Concatenated: {output_path}")
             return True
@@ -276,20 +294,17 @@ class VideoProcessor:
                         text: str, x: int = 10, y: int = 10,
                         font_size: int = 24, color: str = 'white') -> bool:
         """Add text overlay to video"""
-        # Escape special characters
-        escaped_text = text.replace("'", "\\'").replace(":", "\\:")
-        
-        drawtext = f"drawtext=text='{escaped_text}':x={x}:y={y}:fontsize={font_size}:fontcolor={color}"
-        
-        args = [
-            '-i', input_path,
-            '-vf', drawtext,
-            '-c:a', 'copy',
-            '-y',
-            output_path
-        ]
-        
-        success, error = self._run_ffmpeg(args)
+        if (not re.fullmatch(r"(?:[A-Za-z]+|#[0-9a-fA-F]{6,8})", color) or
+                any(type(value) is not int for value in (x, y, font_size)) or font_size <= 0):
+            return False
+        with tempfile.TemporaryDirectory(prefix="overlay-") as folder:
+            (Path(folder) / "title.txt").write_text(text, encoding="utf-8")
+            drawtext = (f"drawtext=textfile=title.txt:expansion=none:x={x}:y={y}:"
+                        f"fontsize={font_size}:fontcolor={color}")
+            args = ['-i', str(Path(input_path).resolve()), '-vf', drawtext,
+                    '-c:a', 'copy', str(Path(output_path).absolute())]
+            success, error = self._run_ffmpeg(args, cwd=folder)
+
         if success:
             logger.info(f"Text overlay added: {output_path}")
             return True
@@ -312,23 +327,28 @@ class VideoProcessor:
         """
         width, height = target_resolution
         
-        # Crop to vertical 9:16, then resize
+        info = self.get_info(input_path)
+        if (not info or not math.isfinite(start + duration) or not 0 <= start < info.duration
+                or duration <= 0 or any(type(v) is not int or v < 2 or v % 2
+                                       for v in (width, height))):
+            return False
+        duration = min(duration, info.duration - start)
+        # Cover the target without stretching or cropping beyond a portrait source.
         filter_complex = (
-            f"crop=ih*9/16:ih,scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+            f"scale={width}:{height}:force_original_aspect_ratio=increase:"
+            f"force_divisible_by=2,crop={width}:{height},setsar=1"
         )
-        
+
         args = [
-            '-i', input_path,
-            '-ss', str(start),
+            '-ss', str(start), '-i', str(Path(input_path).resolve()),
             '-t', str(duration),
             '-vf', filter_complex,
             '-c:a', 'aac',
-            '-b:a', '128k',
-            '-y',
+            '-b:a', '192k',
+            '-map_metadata', '-1',
             output_path
         ]
-        
+
         success, error = self._run_ffmpeg(args)
         if success:
             logger.info(f"Short created: {output_path}")
@@ -352,7 +372,7 @@ class VideoProcessor:
         if target_size_mb:
             # Calculate bitrate for target size
             info = self.get_info(input_path)
-            if info:
+            if info and info.duration > 0 and math.isfinite(target_size_mb) and target_size_mb > 0:
                 target_bitrate = int((target_size_mb * 8 * 1024 * 1024) / info.duration)
                 video_bitrate = int(target_bitrate * 0.9)  # 90% for video
                 audio_bitrate = int(target_bitrate * 0.1)  # 10% for audio
@@ -365,7 +385,7 @@ class VideoProcessor:
                     output_path
                 ]
             else:
-                args = ['-i', input_path, '-crf', str(crf), '-y', output_path]
+                return False
         else:
             args = [
                 '-i', input_path,
@@ -417,32 +437,8 @@ if __name__ == "__main__":
     
     print(f"✅ ffmpeg found: {processor.ffmpeg_path}")
     
-    # Test with sample video if available
-    test_videos = [
-        "/tmp/test_video.mp4",
-        "/root/.openclaw/workspace/assets/test.mp4"
-    ]
-    
-    found_video = None
-    for v in test_videos:
-        if os.path.exists(v):
-            found_video = v
-            break
-    
-    if found_video:
-        print(f"\n🧪 Testing with: {found_video}")
-        
-        # Test info extraction
-        info = processor.get_info(found_video)
-        if info:
-            print(f"✅ Video info:")
-            print(f"   Duration: {info.duration:.2f}s")
-            print(f"   Resolution: {info.width}x{info.height}")
-            print(f"   FPS: {info.fps:.2f}")
-            print(f"   Codec: {info.codec}")
-    else:
-        print("\nℹ️ No test video found")
-        print("   Install ffmpeg to use video features:")
-        print("   apt-get update && apt-get install -y ffmpeg")
-    
-    print("\n✅ Video Toolkit ready!")
+    if len(sys.argv) > 1:
+        info = processor.get_info(sys.argv[1])
+        if not info:
+            sys.exit("Kan ikke lese videofilen")
+        print(f"{info.width} × {info.height} · {info.duration:.2f} s · {info.fps:.2f} fps")

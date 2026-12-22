@@ -9,68 +9,25 @@ echo ""
 
 ERRORS=0
 
-# 1. Sjekk at nødvendige filer finnes
-echo "✓ Sjekker filer..."
-if [ ! -f "/root/.openclaw/workspace/scripts/podcast-clipper.py" ]; then
-    echo "  ❌ podcast-clipper.py mangler"
-    ERRORS=$((ERRORS+1))
-else
-    echo "  ✅ podcast-clipper.py"
-fi
-
-if [ ! -f "/root/.openclaw/workspace/scripts/daily-podcast-clips.sh" ]; then
-    echo "  ❌ daily-podcast-clips.sh mangler"
-    ERRORS=$((ERRORS+1))
-else
-    echo "  ✅ daily-podcast-clips.sh"
-fi
-
-# 2. Sjekk at ffmpeg er installert
-echo ""
-echo "✓ Sjekker avhengigheter..."
-if command -v ffmpeg >/dev/null 2>&1; then
-    echo "  ✅ ffmpeg ($(ffmpeg -version | head -1 | cut -d' ' -f3))"
-else
-    echo "  ❌ ffmpeg ikke installert"
-    ERRORS=$((ERRORS+1))
-fi
-
-if command -v python3 >/dev/null 2>&1; then
-    echo "  ✅ python3 ($(python3 --version))"
-else
-    echo "  ❌ python3 ikke installert"
-    ERRORS=$((ERRORS+1))
-fi
-
-# 3. Sjekk at dagens klipp finnes
-echo ""
-echo "✓ Sjekker dagens produksjon..."
-TODAY_DIR="/tmp/podcast-clips/$(date +%Y%m%d)"
-if [ -d "$TODAY_DIR" ]; then
-    CLIP_COUNT=$(ls -1 "$TODAY_DIR"/clip_*.mp3 2>/dev/null | wc -l)
-    if [ "$CLIP_COUNT" -ge 3 ]; then
-        echo "  ✅ $CLIP_COUNT klipp funnet i $TODAY_DIR"
-    else
-        echo "  ⚠️  Kun $CLIP_COUNT klipp funnet (forventet 3+)"
-    fi
-else
-    echo "  ⚠️  Ingen produksjon i dag ($TODAY_DIR finnes ikke)"
-fi
-
-# 4. Verifiser at klipp er gyldige
-echo ""
-echo "✓ Verifiserer MP3-filer..."
-for f in "$TODAY_DIR"/clip_*.mp3; do
-    if [ -f "$f" ]; then
-        if ffprobe -v error "$f" >/dev/null 2>&1; then
-            DURATION=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$f" | cut -d. -f1)
-            echo "  ✅ $(basename $f) (${DURATION}s)"
-        else
-            echo "  ❌ $(basename $f) - ugyldig fil"
-            ERRORS=$((ERRORS+1))
-        fi
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+for command_name in ffmpeg ffprobe python3; do
+    if ! command -v "$command_name" >/dev/null 2>&1; then
+        echo "Mangler $command_name"
+        ERRORS=$((ERRORS + 1))
     fi
 done
+for script in podcast-clipper.py daily-podcast-clips.sh podcast_signal.py podcast_media.py; do
+    if [ ! -f "$SCRIPT_DIR/$script" ]; then
+        echo "Mangler $script"
+        ERRORS=$((ERRORS + 1))
+    fi
+done
+if ! python3 -B "$SCRIPT_DIR/podcast-clipper.py" status; then
+    ERRORS=$((ERRORS + 1))
+fi
+if [ "${1:-}" = "--local" ]; then
+    exit "$ERRORS"
+fi
 
 # 5. Sjekk cron-job
 echo ""
@@ -84,9 +41,8 @@ fi
 # 6. Sjekk RSS-feed
 echo ""
 echo "✓ Sjekker RSS-feed..."
-if python3 /root/.openclaw/workspace/scripts/podcast-clipper.py fetch-latest >/dev/null 2>&1; then
-    EP_COUNT=$(cat /tmp/podcast-clips/episodes.json 2>/dev/null | grep -c '"title"' || echo "0")
-    echo "  ✅ RSS-feed tilgjengelig ($EP_COUNT episoder)"
+if python3 -B "$SCRIPT_DIR/podcast-clipper.py" fetch-latest >/dev/null 2>&1; then
+    echo "  ✅ RSS-feed tilgjengelig"
 else
     echo "  ❌ RSS-feed utilgjengelig"
     ERRORS=$((ERRORS+1))
@@ -96,7 +52,7 @@ fi
 echo ""
 echo "=========================================="
 if [ $ERRORS -eq 0 ]; then
-    echo "  ✅ SYSTEMET FUNGERER PERFEKT"
+    echo "  ✅ Filkontrollene besto"
 else
     echo "  ⚠️  $ERRORS FEIL FUNNET"
 fi

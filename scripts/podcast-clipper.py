@@ -1,238 +1,261 @@
 #!/usr/bin/env python3
-"""
-Podcast Clipper - Hent og klipp ut snutter fra podkast-episoder
-"""
+"""Fetch, inspect and cut local podcast material. Never publish media."""
 
 import argparse
+from datetime import datetime
 import json
 import os
+from pathlib import Path
 import re
 import sys
-from datetime import datetime
-from pathlib import Path
+import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
 
-# Konfigurasjon
+from podcast_media import (cut, digest, download, episode_key, job_lock,
+                           staged, video, workspace, write_json)
+from podcast_signal import ClipError, Signal, MAX_SECONDS, MIN_SECONDS, limits, probe
+
 RSS_FEED = "https://rss.podplaystudio.com/4035.xml"
-CACHE_DIR = Path("/tmp/podcast-clips")
+CACHE_DIR = Path(os.environ.get("PODCAST_CLIP_DIR", "/tmp/podcast-clips"))
 CACHE_FILE = CACHE_DIR / "episodes.json"
 
-# Opprett cache-mappe
-CACHE_DIR.mkdir(exist_ok=True)
 
-def fetch_rss():
-    """Hent og parse RSS-feed"""
+def fetch_rss(allow_cache=True):
     try:
         with urllib.request.urlopen(RSS_FEED, timeout=30) as response:
-            xml_content = response.read()
-        
-        root = ET.fromstring(xml_content)
-        
-        # Finn alle item-elementer (episoder)
-        # RSS namespace
-        ns = {'content': 'http://purl.org/rss/1.0/modules/content/'}
-        
+            data = response.read(8 * 1024 * 1024 + 1)
+        if len(data) > 8 * 1024 * 1024:
+            raise ClipError("Episodelisten er for stor")
         episodes = []
-        for item in root.findall('.//item'):
-            title = item.find('title')
-            description = item.find('description')
-            pub_date = item.find('pubDate')
-            enclosure = item.find('enclosure')
-            duration = item.find('.//{http://www.itunes.com/dtds/podcast-1.0.dtd}duration')
-            
-            episode = {
-                'title': title.text.strip() if title is not None and title.text else 'Ukjent tittel',
-                'description': description.text if description is not None and description.text else '',
-                'pub_date': pub_date.text if pub_date is not None else '',
-                'audio_url': enclosure.get('url') if enclosure is not None else '',
-                'duration': duration.text if duration is not None else '0'
-            }
-            episodes.append(episode)
-        
-        # Lagre til cache
-        with open(CACHE_FILE, 'w', encoding='utf-8') as f:
-            json.dump(episodes, f, ensure_ascii=False, indent=2)
-        
+        for item in ET.fromstring(data).findall(".//item"):
+            enclosure = item.find("enclosure")
+            episodes.append({
+                "title": (item.findtext("title") or "Ukjent tittel").strip(),
+                "description": item.findtext("description", ""),
+                "pub_date": item.findtext("pubDate", ""),
+                "guid": item.findtext("guid", "").strip(),
+                "audio_url": enclosure.get("url", "") if enclosure is not None else "",
+                "duration": item.findtext("{http://www.itunes.com/dtds/podcast-1.0.dtd}duration", "0"),
+            })
+        if not episodes:
+            raise ClipError("Ingen episoder i dagens feed")
+        workspace(CACHE_DIR)
+        write_json(CACHE_FILE, episodes)
         return episodes
-    except Exception as e:
-        print(f"❌ Feil ved henting av RSS: {e}")
-        # Prøv å lese fra cache hvis tilgjengelig
-        if CACHE_FILE.exists():
-            with open(CACHE_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        return []
+    except (OSError, ET.ParseError, ClipError) as exc:
+        if allow_cache and CACHE_FILE.is_file() and not CACHE_FILE.is_symlink():
+            print("Viser tidligere lagret liste", file=sys.stderr)
+            return json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+        raise ClipError("Kunne ikke hente en aktuell episodeliste") from exc
+
 
 def list_episodes(limit=10):
-    """List siste episoder"""
-    episodes = fetch_rss()
-    
-    print(f"\n🎙️  SISTE {min(limit, len(episodes))} EPISODER")
-    print("=" * 60)
-    
-    for i, ep in enumerate(episodes[:limit], 1):
-        title = ep['title'][:50] + '...' if len(ep['title']) > 50 else ep['title']
-        date = ep['pub_date'][:16] if ep['pub_date'] else 'Ukjent dato'
-        print(f"\n{i}. {title}")
-        print(f"   📅 {date}")
-        print(f"   🔗 {ep['audio_url'][:60]}...")
-    
-    return episodes[:limit]
+    episodes = fetch_rss()[:limit]
+    for i, episode in enumerate(episodes, 1):
+        print(f"{i}. {episode['title'][:80]}")
+        print(f"   {episode['pub_date'][:16]}")
+    return episodes
+
+
+def save_episode(episode, directory):
+    name = re.sub(r"[^\w-]+", "_", episode["title"]).strip("_")[:30] or "episode"
+    path = workspace(directory) / f"{name}_{episode_key(episode)[:16]}.mp3"
+    if path.is_file() and not path.is_symlink():
+        try:
+            probe(path)
+            return path
+        except ClipError:
+            pass
+    return download(episode["audio_url"], path)
+
 
 def download_episode(episode_index=0, output_dir=None, quiet=False):
-    """Last ned en episode"""
-    episodes = fetch_rss()
-    
-    if not episodes or episode_index >= len(episodes):
-        if not quiet:
-            print("❌ Ingen episode funnet")
-        return None
-    
-    episode = episodes[episode_index]
-    
-    if output_dir is None:
-        output_dir = CACHE_DIR
-    else:
-        output_dir = Path(output_dir)
-        output_dir.mkdir(exist_ok=True)
-    
-    # Lag filnavn fra tittel
-    safe_title = re.sub(r'[^\w\s-]', '', episode['title']).strip().replace(' ', '_')[:30]
-    filename = f"{safe_title}.mp3"
-    filepath = output_dir / filename
-    
-    if filepath.exists():
-        if not quiet:
-            print(f"✅ Fil finnes allerede: {filepath}")
-        return str(filepath)
-    
-    if not quiet:
-        print(f"\n📥 Laster ned: {episode['title'][:50]}...")
-        print(f"   URL: {episode['audio_url'][:60]}...")
-    
-    try:
-        urllib.request.urlretrieve(episode['audio_url'], filepath)
-        if not quiet:
-            print(f"✅ Lastet ned til: {filepath}")
-        return str(filepath)
-    except Exception as e:
-        if not quiet:
-            print(f"❌ Feil ved nedlasting: {e}")
-        return None
+    episodes = fetch_rss(allow_cache=False)
+    if not 0 <= episode_index < len(episodes):
+        raise ClipError("Fant ikke episoden")
+    return str(save_episode(episodes[episode_index], output_dir or CACHE_DIR))
 
-def analyze_audio(filepath):
-    """Analyser lydfil for å finne beste øyeblikk (placeholder)"""
-    print(f"\n🔍 Analyserer: {filepath}")
-    print("   (Krever pydub for faktisk analyse)")
-    
-    # Placeholder - i produksjon ville dette analysert lydnivå, pauser, etc.
-    # For nå returnerer vi mock-data
-    return [
-        {"start": 120, "end": 150, "confidence": 0.85, "type": "laughter"},
-        {"start": 450, "end": 480, "confidence": 0.72, "type": "conversation"},
-        {"start": 890, "end": 920, "confidence": 0.68, "type": "reaction"}
-    ]
+
+def analyze_audio(filepath, count=3, minimum=MIN_SECONDS, maximum=MAX_SECONDS):
+    limits(count, minimum, maximum)
+    return Signal(filepath).select(count, minimum, maximum)
+
 
 def create_clip(audio_path, start, end, output_path, text=None):
-    """Klipp ut en del av lydfilen"""
-    print(f"\n✂️  Lager klipp: {start}s - {end}s")
-    print(f"   Input: {audio_path}")
-    print(f"   Output: {output_path}")
-    
-    # Bruk ffmpeg for å klippe
-    duration = end - start
-    cmd = f'ffmpeg -y -i "{audio_path}" -ss {start} -t {duration} -c copy "{output_path}"'
-    
-    result = os.system(cmd)
-    
-    if result == 0:
-        print(f"✅ Klipp laget: {output_path}")
-        return output_path
-    else:
-        print(f"❌ Feil ved klipping")
-        return None
+    return cut(audio_path, start, end, output_path)
+
 
 def create_video(audio_path, text, output_path, template="default"):
-    """Lag video fra audio med tekst-overlay"""
-    print(f"\n🎬 Lager video med tekst: '{text[:40]}...'")
-    
-    # Placeholder - i produksjon ville dette laget en faktisk video
-    # med tekst-overlay, bakgrunnsbilde, etc.
-    print(f"   (Krever ffmpeg med filter_complex for full implementasjon)")
-    print(f"   Audio: {audio_path}")
-    print(f"   Output: {output_path}")
-    
-    return output_path
+    return video(audio_path, output_path, text, nrj=template == "nrj")
+
 
 def get_latest_episode_info():
-    """Hent info om siste episode"""
-    episodes = fetch_rss()
-    if episodes:
-        return episodes[0]
-    return None
+    episodes = fetch_rss(allow_cache=False)
+    return episodes[0] if episodes else None
+
+
+def completed(folder, identity):
+    marker = folder / "episode.json"
+    if not marker.is_file() or marker.is_symlink():
+        return False
+    try:
+        row = json.loads(marker.read_text(encoding="utf-8"))
+        if row["source"] != identity or not row["clips"]:
+            return False
+        proposal = folder / "moments.json"
+        if proposal.is_symlink() or json.loads(proposal.read_text(encoding="utf-8")) != row["clips"]:
+            return False
+        for entry in row["clips"]:
+            filename = entry["file"]
+            if Path(filename).name != filename:
+                return False
+            path = folder / filename
+            if path.is_symlink() or digest(path) != entry["sha256"]:
+                return False
+        return True
+    except (ValueError, OSError, TypeError, KeyError):
+        return False
+
+
+def daily(local=None, directory=None, count=3, minimum=MIN_SECONDS, maximum=MAX_SECONDS):
+    """Use a single feed snapshot and commit success only after every clip passes."""
+    limits(count, minimum, maximum)
+    base = workspace(directory or CACHE_DIR)
+    with job_lock(base / datetime.now().strftime("%Y%m%d")) as folder:
+        if local:
+            source = Path(local).resolve()
+            if source.parent == folder.resolve() and source.name in {
+                "moments.json", "episode.json", "latest_episode.txt"
+            }:
+                raise ClipError("Ikke bruk arbeidsmappens kontrollfiler som rålyd")
+            title, identity = source.stem, digest(source)
+        else:
+            episode = get_latest_episode_info()
+            if not episode:
+                raise ClipError("Fant ingen episode")
+            title, identity = episode["title"], episode_key(episode)
+        request = [identity, count, minimum, maximum]
+        if completed(folder, request):
+            print("Dagens klipp er allerede kontrollert")
+            return 0
+        if not local:
+            source = save_episode(episode, folder)
+        moments = analyze_audio(source, count, minimum, maximum)
+        if not moments:
+            write_json(folder / "moments.json", [], source)
+            print("Ingen tydelige lydpartier. Lytt gjennom opptaket manuelt")
+            return 0
+        output = []
+        with tempfile.TemporaryDirectory(prefix=".batch-", dir=folder) as batch:
+            for i, item in enumerate(moments):
+                target = Path(batch) / f"clip_{i}_review_{identity[:16]}.mp3"
+                if (folder / target.name).resolve() == source:
+                    raise ClipError("Velg en arbeidsmappe uten originalen")
+                cut(source, item["start"], item["end"], target)
+                output.append(dict(item, file=target.name, sha256=digest(target)))
+            for item in output:
+                os.replace(Path(batch) / item["file"], folder / item["file"])
+        write_json(folder / "moments.json", output, source)
+        with staged(folder / "latest_episode.txt", source) as path:
+            path.write_text(title.strip() + "\n", encoding="utf-8")
+        write_json(folder / "episode.json", {"source": request, "clips": output}, source)
+        print(f"{len(output)} klipp klare for gjennomlytting")
+        return len(output)
+
+
+def review_status(directory=None):
+    folder = Path(directory or CACHE_DIR) / datetime.now().strftime("%Y%m%d")
+    proposals = folder / "moments.json"
+    if not folder.exists():
+        return "Ingen registrert produksjon i dag"
+    with job_lock(folder):
+        if proposals.is_symlink():
+            raise ClipError("Ugyldig kontrollfil")
+        if not proposals.is_file():
+            return "Ingen fullført analyse i dag"
+        rows = json.loads(proposals.read_text(encoding="utf-8"))
+        if rows == []:
+            return "0 tydelige lydpartier. Lytt manuelt"
+        marker = folder / "episode.json"
+        if not marker.is_file() or marker.is_symlink():
+            raise ClipError("Klippene mangler ferdigkontroll")
+        job = json.loads(marker.read_text(encoding="utf-8"))
+        if not isinstance(job, dict) or not isinstance(rows, list) or not job.get("source"):
+            raise ClipError("Ugyldig kontrollfil")
+        if not completed(folder, job["source"]):
+            raise ClipError("Dagens filer er endret eller ufullstendige")
+        for row in rows:
+            if abs(probe(folder / row["file"]) - row["duration"]) > .15:
+                raise ClipError("Feil lydlengde i dagens klipp")
+        if len(rows) == 1:
+            return "1 kontrollert klipp til gjennomlytting"
+        return f"{len(rows)} kontrollerte klipp til gjennomlytting"
+
+
+def selection_args(parser):
+    parser.add_argument("--clips", type=int, default=3)
+    parser.add_argument("--min-duration", type=float, default=MIN_SECONDS)
+    parser.add_argument("--max-duration", type=float, default=MAX_SECONDS)
+
 
 def main():
-    parser = argparse.ArgumentParser(description='Podcast Clipper - Hent og klipp podkast-episoder')
-    subparsers = parser.add_subparsers(dest='command', help='Kommandoer')
-    
-    # fetch-latest
-    subparsers.add_parser('fetch-latest', help='Hent siste episoder fra RSS')
-    
-    # list
-    list_parser = subparsers.add_parser('list', help='List episoder')
-    list_parser.add_argument('--limit', type=int, default=10, help='Antall episoder å vise')
-    
-    # download
-    download_parser = subparsers.add_parser('download', help='Last ned episode')
-    download_parser.add_argument('--episode-index', type=int, default=0, help='Episode-index (0 = siste)')
-    download_parser.add_argument('--output-dir', help='Output-mappe')
-    download_parser.add_argument('--quiet', action='store_true', help='Kun output filsti')
-    
-    # analyze
-    analyze_parser = subparsers.add_parser('analyze', help='Analyser lydfil')
-    analyze_parser.add_argument('--file', required=True, help='Lydfil å analysere')
-    
-    # create-clip
-    clip_parser = subparsers.add_parser('create-clip', help='Lag klipp fra episode')
-    clip_parser.add_argument('--file', required=True, help='Lydfil')
-    clip_parser.add_argument('--start', type=int, required=True, help='Start-tid (sekunder)')
-    clip_parser.add_argument('--end', type=int, required=True, help='Slutt-tid (sekunder)')
-    clip_parser.add_argument('--text', help='Tekst/quote fra klippet')
-    clip_parser.add_argument('--output', help='Output-fil')
-    
-    # to-video
-    video_parser = subparsers.add_parser('to-video', help='Lag video fra klipp')
-    video_parser.add_argument('--audio', required=True, help='Audio-fil')
-    video_parser.add_argument('--text', required=True, help='Tekst-overlay')
-    video_parser.add_argument('--output', required=True, help='Output-fil')
-    
+    parser = argparse.ArgumentParser(description="Finn og klipp lokale podkastutkast")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("fetch-latest")
+    commands.add_parser("status").add_argument("--output-dir")
+    listing = commands.add_parser("list")
+    listing.add_argument("--limit", type=int, default=10)
+    fetch = commands.add_parser("download")
+    fetch.add_argument("--episode-index", type=int, default=0)
+    fetch.add_argument("--output-dir")
+    fetch.add_argument("--quiet", action="store_true")
+    analyze = commands.add_parser("analyze")
+    analyze.add_argument("--file", required=True)
+    analyze.add_argument("--output")
+    selection_args(analyze)
+    job = commands.add_parser("daily")
+    job.add_argument("--file", help="Bruk en lokal fil uten å hente RSS")
+    job.add_argument("--output-dir")
+    selection_args(job)
+    clip = commands.add_parser("create-clip")
+    clip.add_argument("--file", required=True)
+    clip.add_argument("--start", type=float, required=True)
+    clip.add_argument("--end", type=float, required=True)
+    clip.add_argument("--text")
+    clip.add_argument("--output")
+    movie = commands.add_parser("to-video")
+    movie.add_argument("--audio", required=True)
+    movie.add_argument("--text", required=True)
+    movie.add_argument("--output", required=True)
+    movie.add_argument("--template", choices=("default", "nrj"), default="default")
     args = parser.parse_args()
-    
-    if args.command == 'fetch-latest':
-        episodes = fetch_rss()
-        print(f"✅ Hentet {len(episodes)} episoder")
-        
-    elif args.command == 'list':
-        list_episodes(args.limit)
-        
-    elif args.command == 'download':
-        result = download_episode(args.episode_index, args.output_dir, args.quiet)
-        if result:
-            print(result)
-        
-    elif args.command == 'analyze':
-        analyze_audio(args.file)
-        
-    elif args.command == 'create-clip':
-        if not args.output:
-            args.output = f"clip_{args.start}_{args.end}.mp3"
-        create_clip(args.file, args.start, args.end, args.output, args.text)
-        
-    elif args.command == 'to-video':
-        create_video(args.audio, args.text, args.output)
-        
-    else:
-        parser.print_help()
+    try:
+        if args.command == "fetch-latest":
+            print(f"Hentet {len(fetch_rss(allow_cache=False))} episoder")
+        elif args.command == "status":
+            print(review_status(args.output_dir))
+        elif args.command == "list":
+            list_episodes(args.limit)
+        elif args.command == "download":
+            print(download_episode(args.episode_index, args.output_dir, args.quiet))
+        elif args.command == "analyze":
+            rows = analyze_audio(args.file, args.clips, args.min_duration, args.max_duration)
+            if args.output:
+                write_json(args.output, rows, args.file)
+            print(json.dumps(rows, ensure_ascii=False))
+        elif args.command == "daily":
+            daily(args.file, args.output_dir, args.clips, args.min_duration, args.max_duration)
+        elif args.command == "create-clip":
+            target = args.output or f"clip_{args.start:g}_{args.end:g}.mp3"
+            print(create_clip(args.file, args.start, args.end, target, args.text))
+        elif args.command == "to-video":
+            print(create_video(args.audio, args.text, args.output, args.template))
+    except ClipError as exc:
+        parser.error(str(exc))
+    except (OSError, ValueError):
+        parser.error("Kontroller filene og skrivetilgangen")
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()
